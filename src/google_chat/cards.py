@@ -376,6 +376,10 @@ def admin_stats_card(data: dict) -> dict:
                         }
                     }
                 )
+            if r.get("books"):
+                widgets.append(
+                    {"textParagraph": {"text": f"📖 Books: {', '.join(r['books'])}"}}
+                )
             widgets.append({"textParagraph": {"text": ""}})
     else:
         widgets.append(

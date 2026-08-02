@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Habit & Reading Bot for Google Chat - Lambda deployment
+Description: Habit & Reading Bot for Google Chat - Lambda + DynamoDB deployment
 
 Globals:
   Function:
@@ -11,65 +11,214 @@ Globals:
       Variables:
         GROQ_API_KEY: !Ref GroqApiKey
         GROQ_MODEL: llama-3.1-8b-instant
-        DATABASE_URL: !Ref DatabaseUrl
         GOOGLE_PROJECT_NUMBER: !Ref GoogleProjectNumber
         GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
         VERIFY_CHAT_TOKENS: 'true'
         ADMIN_SECRET: !Ref AdminSecret
         ADMIN_EMAIL: !Ref AdminEmail
         REMINDER_HOURS_BEFORE_SLEEP: '2'
+        AWS_REGION_NAME: !Ref AWS::Region
+        USERS_TABLE: !Ref UsersTable
+        SPACES_TABLE: !Ref SpacesTable
+        READING_TABLE: !Ref ReadingTable
+        HABITS_TABLE: !Ref HabitsTable
+        HABIT_LOGS_TABLE: !Ref HabitLogsTable
+        REMINDERS_TABLE: !Ref RemindersTable
 
 Parameters:
   GroqApiKey:
     Type: String
     NoEcho: true
     Description: Groq API key for LLM inference
-  DatabaseUrl:
-    Type: String
-    NoEcho: true
-    Description: PostgreSQL connection string (RDS Proxy or direct)
   GoogleProjectNumber:
     Type: String
     Description: GCP project number for Google Chat API token verification
   AdminSecret:
     Type: String
     NoEcho: true
-    Description: Secret key for admin force-run endpoints
+    Description: Secret key for /admin/* force-run endpoints (called by Google Cloud Scheduler)
   AdminEmail:
     Type: String
     Default: ''
     Description: Global admin email for full stats access
 
 Resources:
+
+  # ── Lambda Function ──────────────────────────────────────────────────────────
   ChatBotFunction:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: habit-reading-bot
-      Handler: src.lambda_handler.lambda_handler
-      CodeUri: src/
+      Handler: src.lambda_handler.handler
+      CodeUri: ./
       Description: Google Chat bot for habit and reading tracking
       Policies:
         - CloudWatchLogsFullAccess
+        - Statement:
+            - Sid: DynamoDBReadWrite
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt UsersTable.Arn
+                - !Sub "${UsersTable.Arn}/index/*"
+                - !GetAtt SpacesTable.Arn
+                - !Sub "${SpacesTable.Arn}/index/*"
+                - !GetAtt ReadingTable.Arn
+                - !Sub "${ReadingTable.Arn}/index/*"
+                - !GetAtt HabitsTable.Arn
+                - !GetAtt HabitLogsTable.Arn
+                - !GetAtt RemindersTable.Arn
       Events:
         ChatEvents:
           Type: Api
           Properties:
             Path: /chat/events
             Method: POST
+        AdminReminders:
+          Type: Api
+          Properties:
+            Path: /admin/reminders
+            Method: POST
+        AdminDigest:
+          Type: Api
+          Properties:
+            Path: /admin/digest
+            Method: POST
+        AdminReading6pm:
+          Type: Api
+          Properties:
+            Path: /admin/reading-reminder-6pm
+            Method: POST
+        AdminReading11pm:
+          Type: Api
+          Properties:
+            Path: /admin/reading-reminder-11pm
+            Method: POST
+        Healthz:
+          Type: Api
+          Properties:
+            Path: /healthz
+            Method: GET
 
-  DatabaseSecret:
-    Type: AWS::SecretsManager::Secret
+  # ── DynamoDB Tables ──────────────────────────────────────────────────────────
+  UsersTable:
+    Type: AWS::DynamoDB::Table
     Properties:
-      Name: habit-reading-bot/database-url
-      Description: PostgreSQL connection string
-      GenerateSecretString:
-        SecretStringTemplate: '{"database_url": ""}'
-        GenerateStringKey: database_url
+      TableName: rbot-users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: google_user_id, AttributeType: S }
+        - { AttributeName: has_sleep_time,  AttributeType: S }
+      KeySchema:
+        - { AttributeName: google_user_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: has_sleep_time-index
+          KeySchema:
+            - { AttributeName: has_sleep_time, KeyType: HASH }
+          Projection:
+            ProjectionType: ALL
+
+  SpacesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: rbot-spaces
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: space_id,   AttributeType: S }
+        - { AttributeName: space_type, AttributeType: S }
+      KeySchema:
+        - { AttributeName: space_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: space_type-index
+          KeySchema:
+            - { AttributeName: space_type, KeyType: HASH }
+          Projection:
+            ProjectionType: ALL
+
+  ReadingTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: rbot-reading-logs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: user_id,         AttributeType: S }
+        - { AttributeName: sk,              AttributeType: S }
+        - { AttributeName: space_id,        AttributeType: S }
+        - { AttributeName: log_date,        AttributeType: S }
+        - { AttributeName: thread_name_idx, AttributeType: S }
+      KeySchema:
+        - { AttributeName: user_id, KeyType: HASH }
+        - { AttributeName: sk,      KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: space_id-log_date-index
+          KeySchema:
+            - { AttributeName: space_id,  KeyType: HASH }
+            - { AttributeName: log_date,  KeyType: RANGE }
+          Projection:
+            ProjectionType: ALL
+        - IndexName: thread_name-index
+          KeySchema:
+            - { AttributeName: thread_name_idx, KeyType: HASH }
+          Projection:
+            ProjectionType: ALL
+
+  HabitsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: rbot-habits
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: user_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: user_id, KeyType: HASH }
+
+  HabitLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: rbot-habit-logs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: user_id,  AttributeType: S }
+        - { AttributeName: log_date, AttributeType: S }
+      KeySchema:
+        - { AttributeName: user_id,  KeyType: HASH }
+        - { AttributeName: log_date, KeyType: RANGE }
+
+  RemindersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: rbot-reminders-sent
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: user_id,   AttributeType: S }
+        - { AttributeName: date_kind, AttributeType: S }
+      KeySchema:
+        - { AttributeName: user_id,   KeyType: HASH }
+        - { AttributeName: date_kind, KeyType: RANGE }
 
 Outputs:
   ApiEndpoint:
-    Description: API Gateway endpoint URL
+    Description: API Gateway endpoint URL (set as Google Chat app webhook)
     Value: !Sub 'https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/chat/events'
+
+  AdminReminderEndpoint:
+    Description: >
+      POST to this URL from Google Cloud Scheduler at 6 PM IST daily.
+      Add ?key=<ADMIN_SECRET> as a query param.
+    Value: !Sub 'https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/admin/reading-reminder-6pm'
+
+  AdminReminder11pmEndpoint:
+    Description: >
+      POST to this URL from Google Cloud Scheduler at 11 PM IST daily.
+      Add ?key=<ADMIN_SECRET> as a query param.
+    Value: !Sub 'https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/admin/reading-reminder-11pm'
+
   FunctionName:
     Description: Lambda function name
     Value: !Ref ChatBotFunction

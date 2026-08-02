@@ -1,17 +1,32 @@
+"""Habit tracking service — DynamoDB backend.
+
+Replaces all SQLAlchemy session calls with direct boto3 put_item / get_item / query.
+Table handles come from src.db.dynamo; dataclasses replace ORM models.
+"""
 import logging
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from boto3.dynamodb.conditions import Attr, Key
 
-from src.db.models import Habit, HabitLog, ReminderSent, Streak, User
+from src.db.dynamo import (
+    Habit,
+    HabitLog,
+    User,
+    habits_tbl,
+    habit_logs_tbl,
+    reading_tbl,
+    reminders_tbl,
+    users_tbl,
+)
 from src.services import llm
 
 log = logging.getLogger(__name__)
 
 DEFAULT_TZ = "Asia/Kolkata"
 
+
+# ── Time helpers ──────────────────────────────────────────────────────────────
 
 def user_now(tz_name: str) -> datetime:
     try:
@@ -20,172 +35,216 @@ def user_now(tz_name: str) -> datetime:
         return datetime.now(ZoneInfo(DEFAULT_TZ))
 
 
-def next_streak(last_log_date: date | None, current: int, log_date: date) -> int:
+def _today(tz_name: str) -> str:
+    """Return today's date as 'YYYY-MM-DD' in the user's timezone."""
+    return user_now(tz_name).strftime("%Y-%m-%d")
+
+
+# ── Streak logic (pure, unchanged) ───────────────────────────────────────────
+
+def next_streak(last_log_date: str | None, current: int, log_date: str) -> int:
     """Pure streak transition — unit-tested."""
     if last_log_date is None:
         return 1
     if log_date == last_log_date:
         return max(current, 1)
-    if log_date - last_log_date == timedelta(days=1):
+    last = date.fromisoformat(last_log_date)
+    today = date.fromisoformat(log_date)
+    if today - last == timedelta(days=1):
         return max(current, 0) + 1
     return 1
 
 
-def get_or_create_user(
-    session: Session, google_user_id: str, display_name: str
-) -> User:
-    user = session.scalar(select(User).where(User.google_user_id == google_user_id))
-    if user is None:
-        user = User(google_user_id=google_user_id, display_name=display_name)
-        session.add(user)
-        session.flush()
-    elif display_name and user.display_name != display_name:
-        user.display_name = display_name
+# ── User CRUD ─────────────────────────────────────────────────────────────────
+
+def get_or_create_user(google_user_id: str, display_name: str) -> User:
+    resp = users_tbl.get_item(Key={"google_user_id": google_user_id})
+    item = resp.get("Item")
+    if item:
+        user = User.from_item(item)
+        if display_name and user.display_name != display_name:
+            user.display_name = display_name
+            users_tbl.put_item(Item=user.to_item())
+        return user
+    # Create new user
+    now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    user = User(google_user_id=google_user_id, display_name=display_name, created_at=now)
+    users_tbl.put_item(Item=user.to_item())
     return user
 
 
-def create_habit(
-    session: Session, user: User, timezone: str, sleep_time: time
-) -> Habit:
+def save_user(user: User) -> None:
+    users_tbl.put_item(Item=user.to_item())
+
+
+# ── Habit CRUD ────────────────────────────────────────────────────────────────
+
+def get_habit(user_id: str) -> Habit | None:
+    resp = habits_tbl.get_item(Key={"user_id": user_id})
+    item = resp.get("Item")
+    return Habit.from_item(item) if item else None
+
+
+def create_habit(user: User, timezone: str, sleep_time_str: str) -> Habit:
+    """Create the reading habit and persist user timezone + sleep_time."""
     ZoneInfo(timezone)  # raises if invalid
     user.timezone = timezone
-    user.sleep_time = sleep_time
-    habit = Habit(user_id=user.id, name="reading", active=True)
-    session.add(habit)
-    session.flush()
-    session.add(Streak(habit_id=habit.id))
-    session.commit()
+    user.sleep_time = sleep_time_str
+    save_user(user)
+
+    now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    habit = Habit(user_id=user.google_user_id, name="reading", active=True, created_at=now)
+    habits_tbl.put_item(Item=habit.to_item())
     return habit
 
 
-def active_habits(session: Session, user: User) -> list[Habit]:
-    return list(
-        session.scalars(
-            select(Habit).where(Habit.user_id == user.id, Habit.active.is_(True))
-        )
-    )
+def active_habits(user: User) -> list[Habit]:
+    habit = get_habit(user.google_user_id)
+    if habit and habit.active:
+        return [habit]
+    return []
+
+
+# ── Habit log + streak ────────────────────────────────────────────────────────
+
+def _get_habit_log(user_id: str, log_date: str) -> HabitLog | None:
+    resp = habit_logs_tbl.get_item(Key={"user_id": user_id, "log_date": log_date})
+    item = resp.get("Item")
+    return HabitLog.from_item(item) if item else None
 
 
 def log_progress(
-    session: Session,
     user: User,
     text: str,
     space_name: str,
     thread_name: str,
 ) -> str:
     """Record a habit check-in and return the reply text."""
-    habits = active_habits(session, user)
+    habits = active_habits(user)
     if not habits:
         return (
             "You don't have an active habit yet — use /habit or the '🌱 Build a "
             "habit' button to start one first."
         )
 
-    names = [h.name for h in habits]
+    habit = habits[0]
+    names = [habit.name]
     parsed = llm.parse_habit_log(text, names)
-    if parsed is None and len(habits) == 1:
-        parsed = {"habit_name": names[0], "note": text}
     if parsed is None:
-        return (
-            "I couldn't tell which habit that's for. You have: "
-            + ", ".join(f"'{n}'" for n in names)
-            + " — mention one by name."
-        )
+        parsed = {"habit_name": habit.name, "note": text}
 
-    habit = next(h for h in habits if h.name == parsed["habit_name"])
-    today = user_now(user.timezone).date()
+    today = _today(user.timezone)
 
-    existing = session.scalar(
-        select(HabitLog).where(
-            HabitLog.habit_id == habit.id, HabitLog.log_date == today
-        )
-    )
+    existing = _get_habit_log(user.google_user_id, today)
     if existing:
         existing.raw_text = text
         existing.llm_note = parsed["note"]
-        session.commit()
-        streak = session.get(Streak, habit.id)
+        habit_logs_tbl.put_item(Item=existing.to_item())
         return (
             f"Already counted '{habit.name}' for today — updated your note. "
-            f"Streak stands at {streak.current_streak if streak else 1} day(s). 🔁"
+            f"Streak stands at {habit.current_streak} day(s). 🔁"
         )
 
-    session.add(
-        HabitLog(
-            habit_id=habit.id,
-            user_id=user.id,
-            log_date=today,
-            raw_text=text,
-            llm_note=parsed["note"],
-            space_id=space_name,
-            thread_name=thread_name or "",
-        )
+    # New log
+    log_entry = HabitLog(
+        user_id=user.google_user_id,
+        log_date=today,
+        raw_text=text,
+        llm_note=parsed["note"],
+        space_id=space_name,
+        thread_name=thread_name or "",
     )
-    streak = session.get(Streak, habit.id) or Streak(habit_id=habit.id)
-    streak.current_streak = next_streak(
-        streak.last_log_date, streak.current_streak, today
-    )
-    streak.longest_streak = max(streak.longest_streak, streak.current_streak)
-    streak.last_log_date = today
-    session.merge(streak)
-    session.commit()
+    habit_logs_tbl.put_item(Item=log_entry.to_item())
 
-    return llm.habit_encouragement(habit.name, streak.current_streak, parsed["note"])
+    # Update streak
+    new_streak = next_streak(habit.last_log_date, habit.current_streak, today)
+    habit.current_streak = new_streak
+    habit.longest_streak = max(habit.longest_streak, new_streak)
+    habit.last_log_date = today
+    habits_tbl.put_item(Item=habit.to_item())
+
+    return llm.habit_encouragement(habit.name, new_streak, parsed["note"])
 
 
-def find_users_needing_reminder(
-    session: Session, hours_before_sleep: int
-) -> list[tuple["User", "Habit", int, int]]:
+# ── Reminder helpers ──────────────────────────────────────────────────────────
+
+def find_users_needing_reminder(hours_before_sleep: int) -> list[tuple[User, Habit, int, int]]:
     """Users inside their pre-sleep window with an unlogged reading habit today.
-    Returns tuples of (user, habit, habit_streak, reading_streak).
+    Returns (user, habit, habit_streak, reading_streak).
     """
-    from src.db.models import ReadingLog
     from src.services.digest import _current_reading_streak
 
+    # Query GSI for users who have set a sleep time
+    resp = users_tbl.query(
+        IndexName="has_sleep_time-index",
+        KeyConditionExpression=Key("has_sleep_time").eq("yes"),
+    )
+    items = resp.get("Items", [])
+
     due: list[tuple[User, Habit, int, int]] = []
-    users = list(session.scalars(select(User).where(User.sleep_time.is_not(None))))
-    for user in users:
+    for item in items:
+        user = User.from_item(item)
         now = user_now(user.timezone)
-        today = now.date()
-        sleep_today = datetime.combine(today, user.sleep_time, tzinfo=now.tzinfo)
-        sleep_tomorrow = sleep_today + timedelta(days=1)
-        window = timedelta(hours=hours_before_sleep)
-        in_window = any(
-            candidate - window <= now <= candidate
-            for candidate in (sleep_today, sleep_tomorrow)
-        )
-        if not in_window:
+        today_str = now.strftime("%Y-%m-%d")
+
+        if not user.sleep_time:
             continue
-        already_sent = session.scalar(
-            select(ReminderSent).where(
-                ReminderSent.user_id == user.id,
-                ReminderSent.date == today,
-                ReminderSent.kind == "habit_miss",
-            )
-        )
-        if already_sent:
+
+        # Parse sleep time
+        try:
+            h, m = map(int, user.sleep_time.split(":"))
+        except Exception:
             continue
-        # Compute reading streak for this user
-        reading_logs = list(session.scalars(
-            select(ReadingLog).where(ReadingLog.user_id == user.id)
-        ))
+
+        sleep_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if sleep_dt < now:
+            sleep_dt += timedelta(days=1)
+        window_start = sleep_dt - timedelta(hours=hours_before_sleep)
+        if not (window_start <= now <= sleep_dt):
+            continue
+
+        # Check reminder already sent today
+        reminder_resp = reminders_tbl.get_item(
+            Key={"user_id": user.google_user_id, "date_kind": f"{today_str}#habit_miss"}
+        )
+        if reminder_resp.get("Item"):
+            continue
+
+        # Check if logged today
+        habit = get_habit(user.google_user_id)
+        if not habit or not habit.active:
+            continue
+
+        logged_today = _get_habit_log(user.google_user_id, today_str)
+        if logged_today:
+            continue
+
+        # Compute reading streak
+        reading_logs = _get_all_reading_logs_for_user(user.google_user_id)
         reading_streak = _current_reading_streak(reading_logs)
-        for habit in active_habits(session, user):
-            logged = session.scalar(
-                select(HabitLog).where(
-                    HabitLog.habit_id == habit.id, HabitLog.log_date == today
-                )
-            )
-            if not logged:
-                streak = session.get(Streak, habit.id)
-                due.append((user, habit, streak.current_streak if streak else 0, reading_streak))
+
+        due.append((user, habit, habit.current_streak, reading_streak))
+
     return due
 
 
-def mark_reminder_sent(session: Session, user: User, day: date) -> None:
-    session.merge(ReminderSent(user_id=user.id, date=day, kind="habit_miss"))
-    session.commit()
+def mark_reminder_sent(user: User, day: str) -> None:
+    reminders_tbl.put_item(Item={
+        "user_id": user.google_user_id,
+        "date_kind": f"{day}#habit_miss",
+    })
 
+
+def _get_all_reading_logs_for_user(user_id: str) -> list:
+    """Fetch all reading log items for a user (used for streak calc)."""
+    resp = reading_tbl.query(
+        KeyConditionExpression=Key("user_id").eq(user_id)
+    )
+    from src.db.dynamo import ReadingLog as RL
+    return [RL.from_item(i) for i in resp.get("Items", [])]
+
+
+# ── Reminder message (unchanged logic) ───────────────────────────────────────
 
 def reminder_message(user: User, habit: Habit, streak: int, reading_streak: int = 0) -> str:
     """Build a motivating DM reminder that shows both habit and reading streaks."""

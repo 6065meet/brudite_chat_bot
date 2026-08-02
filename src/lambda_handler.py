@@ -1,8 +1,4 @@
-from mangum import Mangum
-from src.main import app
+from src.main import handler  # noqa: F401 — Mangum handler imported from main
 
-handler = Mangum(app)
-
-
-def lambda_handler(event, context):
-    return handler(event, context)
+# AWS Lambda entry point: handler is already a Mangum(app) instance in main.py.
+# SAM / Lambda config: Handler = src.lambda_handler.handler

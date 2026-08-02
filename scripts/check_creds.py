@@ -52,11 +52,15 @@ if not settings.groq_api_key:
 else:
     print("GROQ_API_KEY: set OK")
 
-# 5. Database URL
-if not settings.database_url:
-    errors.append("DATABASE_URL is not set.")
+# 5. DynamoDB configuration
+import os
+region = os.environ.get("AWS_REGION")
+endpoint = os.environ.get("AWS_ENDPOINT_URL")
+if not region and not endpoint:
+    errors.append("Neither AWS_REGION nor AWS_ENDPOINT_URL is set.")
 else:
-    print(f"DATABASE_URL: {settings.database_url.split('@')[-1]} OK")
+    target = f"Local ({endpoint})" if endpoint else f"AWS ({region})"
+    print(f"DynamoDB Target: {target} OK")
 
 print()
 if errors:

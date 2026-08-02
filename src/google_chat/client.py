@@ -115,8 +115,8 @@ def list_space_members(space_name: str) -> list[dict]:
             members.append(
                 {
                     "google_user_id": user_id,
-                    "display_name": user.display_name or "",
-                    "email": user.email or "",
+                    "display_name": getattr(user, "display_name", ""),
+                    "email": "",
                 }
             )
         return members

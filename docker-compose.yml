@@ -1,32 +1,27 @@
 services:
-  db:
-    image: postgres:16
-    environment:
-      POSTGRES_USER: chatbot
-      POSTGRES_PASSWORD: chatbot
-      POSTGRES_DB: chatbot
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U chatbot -d chatbot"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+  # DynamoDB Local replaces Postgres for local development.
+  # The real tables live in AWS DynamoDB (on-demand billing).
+  # Set AWS_ENDPOINT_URL=http://localhost:8001 in .env to use this.
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    command: "-jar DynamoDBLocal.jar -inMemory -sharedDb"
     ports:
-      - "55432:5432"
+      - "8001:8000"
 
   app:
     build: .
     depends_on:
-      db:
-        condition: service_healthy
+      - dynamodb-local
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg2://chatbot:chatbot@db:5432/chatbot
+      AWS_ENDPOINT_URL: http://dynamodb-local:8000
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_REGION: ap-south-1
     ports:
-      - "8000:8080"
+      - "8000:8000"
     volumes:
       - ./secrets:/secrets:ro
 
 volumes:
-  pgdata:
+  dynamodata:

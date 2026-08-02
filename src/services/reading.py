@@ -1,24 +1,34 @@
+"""Reading log service — DynamoDB backend."""
 import logging
+from datetime import datetime
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from boto3.dynamodb.conditions import Key
 
-from src.db.models import ReadingLog, User
+from src.db.dynamo import ReadingLog, reading_tbl
 from src.services import habits, llm
 
 log = logging.getLogger(__name__)
 
 
+def _make_sk(log_date: str) -> str:
+    """Sort key: 'YYYY-MM-DD#<microsecond-timestamp>' ensures uniqueness and date ordering."""
+    ts = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+    return f"{log_date}#{ts}"
+
+
 def _store(
-    session: Session,
-    user: User,
+    user,
     evaluation: dict,
     space_name: str,
     thread_name: str,
 ) -> ReadingLog:
-    log_date = habits.user_now(user.timezone).date()
+    log_date = habits.user_now(user.timezone).strftime("%Y-%m-%d")
+    sk = _make_sk(log_date)
+    now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     entry = ReadingLog(
-        user_id=user.id,
+        user_id=user.google_user_id,
+        sk=sk,
+        log_date=log_date,
         book_title=evaluation["book_title"],
         chapter=evaluation["chapter"],
         summary_text=evaluation["summary"],
@@ -26,27 +36,23 @@ def _store(
         is_vague=evaluation["is_vague"],
         space_id=space_name,
         thread_name=thread_name or "",
-        log_date=log_date,
+        created_at=now,
     )
-    session.add(entry)
-    session.commit()
+    reading_tbl.put_item(Item=entry.to_item())
     return entry
 
 
 def log_reading(
-    session: Session,
-    user: User,
+    user,
     text: str,
     space_name: str,
     thread_name: str,
     fields: dict | None = None,
 ) -> str:
     """Evaluate + store a reading log; return the thread reply text."""
-    # Reject empty submissions
     if not text and (not fields or all(not v.strip() for v in fields.values())):
         return "Please fill in at least one field — book title, chapter, or summary."
 
-    # Validate fields before calling the LLM
     if fields:
         missing = []
         if not (fields.get("book_title") or "").strip():
@@ -69,9 +75,8 @@ def log_reading(
     book = evaluation["book_title"] or "your book"
     chapter = f" ({evaluation['chapter']})" if evaluation["chapter"] else ""
 
-    # Always store the log — even vague ones — so the log count is never 0.
-    # Vague logs are flagged is_vague=True; try_improve_vague_log() can upgrade them later.
-    _store(session, user, evaluation, space_name, thread_name)
+    # Always store — even vague logs — so the count is never 0.
+    _store(user, evaluation, space_name, thread_name)
 
     if evaluation["is_vague"]:
         return (
@@ -80,11 +85,9 @@ def log_reading(
             "Reply in this thread with more specific details and I'll upgrade your log! 💪"
         )
 
-    # Build the reply with quality score and feedback
     score = f"{evaluation['quality_score']}/5" if evaluation["quality_score"] else "—"
     parts = [f"📖 {book}{chapter} — logged! Quality: {score}.", evaluation["feedback"]]
 
-    # Add reflective questions
     questions = llm.generate_reflective_questions(evaluation["summary"])
     if questions:
         parts.append("🤔 Reflect on these:")
@@ -94,24 +97,28 @@ def log_reading(
     return "\n".join(parts)
 
 
-def try_improve_vague_log(
-    session: Session, user: User, text: str, thread_name: str
-) -> str | None:
-    """If this user has a vague reading log in this thread, re-evaluate the
-    combined content and update it. Returns reply text, or None if not applicable."""
+def try_improve_vague_log(user, text: str, thread_name: str) -> str | None:
+    """If this user has a vague reading log in this thread, re-evaluate and update it."""
     if not thread_name:
         return None
-    entry = session.scalar(
-        select(ReadingLog)
-        .where(
-            ReadingLog.thread_name == thread_name,
-            ReadingLog.user_id == user.id,
-            ReadingLog.is_vague.is_(True),
-        )
-        .order_by(ReadingLog.created_at.desc())
+
+    # Query GSI by thread_name
+    resp = reading_tbl.query(
+        IndexName="thread_name-index",
+        KeyConditionExpression=Key("thread_name_idx").eq(thread_name),
+        FilterExpression="user_id = :uid AND is_vague = :v",
+        ExpressionAttributeValues={
+            ":uid": user.google_user_id,
+            ":v": True,
+        },
     )
-    if entry is None:
+    items = resp.get("Items", [])
+    if not items:
         return None
+
+    # Pick the most recent vague log in this thread
+    items.sort(key=lambda i: i.get("created_at", ""), reverse=True)
+    entry = ReadingLog.from_item(items[0])
 
     combined = (
         f"Original summary: {entry.summary_text}\n"
@@ -120,14 +127,14 @@ def try_improve_vague_log(
     evaluation = llm.evaluate_reading_summary(combined)
     if evaluation is None:
         return None
+
+    # Update in place
     entry.book_title = evaluation["book_title"] or entry.book_title
     entry.chapter = evaluation["chapter"] or entry.chapter
     entry.summary_text = evaluation["summary"] or entry.summary_text
     entry.quality_score = evaluation["quality_score"]
     entry.is_vague = evaluation["is_vague"]
-    if entry.log_date is None:
-        entry.log_date = habits.user_now(user.timezone).date()
-    session.commit()
+    reading_tbl.put_item(Item=entry.to_item())
 
     if evaluation["is_vague"]:
         return f"Still feels a bit thin — {evaluation['feedback']}"
