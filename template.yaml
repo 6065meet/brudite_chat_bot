@@ -1,0 +1,75 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Habit & Reading Bot for Google Chat - Lambda deployment
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 256
+    Runtime: python3.12
+    Environment:
+      Variables:
+        GROQ_API_KEY: !Ref GroqApiKey
+        GROQ_MODEL: llama-3.1-8b-instant
+        DATABASE_URL: !Ref DatabaseUrl
+        GOOGLE_PROJECT_NUMBER: !Ref GoogleProjectNumber
+        GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
+        VERIFY_CHAT_TOKENS: 'true'
+        ADMIN_SECRET: !Ref AdminSecret
+        ADMIN_EMAIL: !Ref AdminEmail
+        REMINDER_HOURS_BEFORE_SLEEP: '2'
+
+Parameters:
+  GroqApiKey:
+    Type: String
+    NoEcho: true
+    Description: Groq API key for LLM inference
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+    Description: PostgreSQL connection string (RDS Proxy or direct)
+  GoogleProjectNumber:
+    Type: String
+    Description: GCP project number for Google Chat API token verification
+  AdminSecret:
+    Type: String
+    NoEcho: true
+    Description: Secret key for admin force-run endpoints
+  AdminEmail:
+    Type: String
+    Default: ''
+    Description: Global admin email for full stats access
+
+Resources:
+  ChatBotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: habit-reading-bot
+      Handler: src.lambda_handler.lambda_handler
+      CodeUri: src/
+      Description: Google Chat bot for habit and reading tracking
+      Policies:
+        - CloudWatchLogsFullAccess
+      Events:
+        ChatEvents:
+          Type: Api
+          Properties:
+            Path: /chat/events
+            Method: POST
+
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: habit-reading-bot/database-url
+      Description: PostgreSQL connection string
+      GenerateSecretString:
+        SecretStringTemplate: '{"database_url": ""}'
+        GenerateStringKey: database_url
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/chat/events'
+  FunctionName:
+    Description: Lambda function name
+    Value: !Ref ChatBotFunction

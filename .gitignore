@@ -1,0 +1,10 @@
+.env
+secrets/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+env/
+.commandcode/
+chat_bot/.env
+chat_bot/.venv
