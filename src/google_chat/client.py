@@ -14,9 +14,18 @@ SCOPES = ["https://www.googleapis.com/auth/chat.bot"]
 @lru_cache
 def _get_client() -> chat.ChatServiceClient | None:
     try:
-        creds = service_account.Credentials.from_service_account_file(
-            settings.google_application_credentials, scopes=SCOPES
-        )
+        import json
+        creds_var = settings.google_application_credentials
+        if creds_var.strip().startswith("{"):
+            # It's a raw JSON string
+            creds = service_account.Credentials.from_service_account_info(
+                json.loads(creds_var), scopes=SCOPES
+            )
+        else:
+            # It's a file path
+            creds = service_account.Credentials.from_service_account_file(
+                creds_var, scopes=SCOPES
+            )
         return chat.ChatServiceClient(credentials=creds)
     except Exception:
         log.error("Could not initialise ChatServiceClient", exc_info=True)

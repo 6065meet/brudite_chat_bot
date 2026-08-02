@@ -26,117 +26,46 @@ if ENDPOINT:
 client = boto3.client("dynamodb", **kwargs)
 
 TABLES = [
-    # ── rbot-users ──────────────────────────────────────────────────────────
+    # ── rbot-data (Single-Table Design) ─────────────────────────────────────
     {
-        "TableName": os.environ.get("USERS_TABLE", "rbot-users"),
+        "TableName": os.environ.get("DATA_TABLE", "rbot-data"),
         "BillingMode": "PAY_PER_REQUEST",
         "AttributeDefinitions": [
-            {"AttributeName": "google_user_id", "AttributeType": "S"},
-            {"AttributeName": "has_sleep_time",  "AttributeType": "S"},
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "gsi1pk", "AttributeType": "S"},
+            {"AttributeName": "gsi1sk", "AttributeType": "S"},
+            {"AttributeName": "gsi2pk", "AttributeType": "S"},
+            {"AttributeName": "gsi2sk", "AttributeType": "S"},
         ],
         "KeySchema": [
-            {"AttributeName": "google_user_id", "KeyType": "HASH"},
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
         ],
         "GlobalSecondaryIndexes": [
             {
-                "IndexName": "has_sleep_time-index",
-                "KeySchema": [{"AttributeName": "has_sleep_time", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "ALL"},
-            }
-        ],
-    },
-    # ── rbot-spaces ─────────────────────────────────────────────────────────
-    {
-        "TableName": os.environ.get("SPACES_TABLE", "rbot-spaces"),
-        "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [
-            {"AttributeName": "space_id",   "AttributeType": "S"},
-            {"AttributeName": "space_type", "AttributeType": "S"},
-        ],
-        "KeySchema": [
-            {"AttributeName": "space_id", "KeyType": "HASH"},
-        ],
-        "GlobalSecondaryIndexes": [
-            {
-                "IndexName": "space_type-index",
-                "KeySchema": [{"AttributeName": "space_type", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "ALL"},
-            }
-        ],
-    },
-    # ── rbot-reading-logs ───────────────────────────────────────────────────
-    {
-        "TableName": os.environ.get("READING_TABLE", "rbot-reading-logs"),
-        "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [
-            {"AttributeName": "user_id",        "AttributeType": "S"},
-            {"AttributeName": "sk",             "AttributeType": "S"},
-            {"AttributeName": "space_id",       "AttributeType": "S"},
-            {"AttributeName": "log_date",       "AttributeType": "S"},
-            {"AttributeName": "thread_name_idx","AttributeType": "S"},
-        ],
-        "KeySchema": [
-            {"AttributeName": "user_id", "KeyType": "HASH"},
-            {"AttributeName": "sk",      "KeyType": "RANGE"},
-        ],
-        "GlobalSecondaryIndexes": [
-            {
-                "IndexName": "space_id-log_date-index",
+                "IndexName": "gsi1",
                 "KeySchema": [
-                    {"AttributeName": "space_id",  "KeyType": "HASH"},
-                    {"AttributeName": "log_date",  "KeyType": "RANGE"},
+                    {"AttributeName": "gsi1pk", "KeyType": "HASH"},
+                    {"AttributeName": "gsi1sk", "KeyType": "RANGE"},
                 ],
                 "Projection": {"ProjectionType": "ALL"},
             },
             {
-                "IndexName": "thread_name-index",
-                "KeySchema": [{"AttributeName": "thread_name_idx", "KeyType": "HASH"}],
+                "IndexName": "gsi2",
+                "KeySchema": [
+                    {"AttributeName": "gsi2pk", "KeyType": "HASH"},
+                    {"AttributeName": "gsi2sk", "KeyType": "RANGE"},
+                ],
                 "Projection": {"ProjectionType": "ALL"},
             },
-        ],
-    },
-    # ── rbot-habits ─────────────────────────────────────────────────────────
-    {
-        "TableName": os.environ.get("HABITS_TABLE", "rbot-habits"),
-        "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [
-            {"AttributeName": "user_id", "AttributeType": "S"},
-        ],
-        "KeySchema": [
-            {"AttributeName": "user_id", "KeyType": "HASH"},
-        ],
-    },
-    # ── rbot-habit-logs ─────────────────────────────────────────────────────
-    {
-        "TableName": os.environ.get("HABIT_LOGS_TABLE", "rbot-habit-logs"),
-        "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [
-            {"AttributeName": "user_id",  "AttributeType": "S"},
-            {"AttributeName": "log_date", "AttributeType": "S"},
-        ],
-        "KeySchema": [
-            {"AttributeName": "user_id",  "KeyType": "HASH"},
-            {"AttributeName": "log_date", "KeyType": "RANGE"},
-        ],
-    },
-    # ── rbot-reminders-sent ─────────────────────────────────────────────────
-    {
-        "TableName": os.environ.get("REMINDERS_TABLE", "rbot-reminders-sent"),
-        "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [
-            {"AttributeName": "user_id",   "AttributeType": "S"},
-            {"AttributeName": "date_kind", "AttributeType": "S"},
-        ],
-        "KeySchema": [
-            {"AttributeName": "user_id",   "KeyType": "HASH"},
-            {"AttributeName": "date_kind", "KeyType": "RANGE"},
         ],
     },
 ]
 
 
 def create_tables() -> None:
-    existing = {t["TableName"] for t in client.list_tables()["TableNames"]}
+    existing = set(client.list_tables()["TableNames"])
     created = 0
     for spec in TABLES:
         name = spec["TableName"]

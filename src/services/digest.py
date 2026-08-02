@@ -9,7 +9,7 @@ from datetime import date, timedelta
 
 from boto3.dynamodb.conditions import Key
 
-from src.db.dynamo import ReadingLog, spaces_tbl, users_tbl, reading_tbl
+from src.db.dynamo import ReadingLog, data_tbl
 from src.google_chat.client import list_space_members, send_space_message, user_mention
 from src.services import habits, llm
 
@@ -50,26 +50,26 @@ def _period_title(period: str | None) -> str:
 
 def _get_all_spaces(space_type: str = "SPACE") -> list[dict]:
     """Return all spaces of a given type from DynamoDB."""
-    resp = spaces_tbl.query(
-        IndexName="space_type-index",
-        KeyConditionExpression=Key("space_type").eq(space_type),
+    resp = data_tbl.query(
+        IndexName="gsi1",
+        KeyConditionExpression=Key("gsi1pk").eq(f"TYPE#{space_type}") & Key("gsi1sk").begins_with("SPACE#"),
     )
     return resp.get("Items", [])
 
 
 def _reading_logs_for_user(user_id: str) -> list[ReadingLog]:
     """All reading logs for a user, queried by PK."""
-    resp = reading_tbl.query(
-        KeyConditionExpression=Key("user_id").eq(user_id)
+    resp = data_tbl.query(
+        KeyConditionExpression=Key("pk").eq(f"USER#{user_id}") & Key("sk").begins_with("READ#")
     )
     return [ReadingLog.from_item(i) for i in resp.get("Items", [])]
 
 
 def _reading_logs_for_space(space_id: str) -> list[ReadingLog]:
     """All reading logs for a space, queried via GSI."""
-    resp = reading_tbl.query(
-        IndexName="space_id-log_date-index",
-        KeyConditionExpression=Key("space_id").eq(space_id),
+    resp = data_tbl.query(
+        IndexName="gsi1",
+        KeyConditionExpression=Key("gsi1pk").eq(f"SPACE#{space_id}") & Key("gsi1sk").begins_with("DATE#"),
     )
     return [ReadingLog.from_item(i) for i in resp.get("Items", [])]
 
@@ -79,17 +79,17 @@ def _reading_logs_for_space_in_range(
 ) -> list[ReadingLog]:
     """Reading logs for a space filtered to a date range via GSI."""
     if start and end:
-        resp = reading_tbl.query(
-            IndexName="space_id-log_date-index",
+        resp = data_tbl.query(
+            IndexName="gsi1",
             KeyConditionExpression=(
-                Key("space_id").eq(space_id)
-                & Key("log_date").between(start.isoformat(), end.isoformat())
+                Key("gsi1pk").eq(f"SPACE#{space_id}")
+                & Key("gsi1sk").between(f"DATE#{start.isoformat()}", f"DATE#{end.isoformat()}")
             ),
         )
     else:
-        resp = reading_tbl.query(
-            IndexName="space_id-log_date-index",
-            KeyConditionExpression=Key("space_id").eq(space_id),
+        resp = data_tbl.query(
+            IndexName="gsi1",
+            KeyConditionExpression=Key("gsi1pk").eq(f"SPACE#{space_id}") & Key("gsi1sk").begins_with("DATE#"),
         )
     return [ReadingLog.from_item(i) for i in resp.get("Items", [])]
 
@@ -282,7 +282,7 @@ def admin_stats_data(
     google_ids = [m["google_user_id"] for m in members]
     db_users: dict[str, object] = {}
     for gid in google_ids:
-        resp = users_tbl.get_item(Key={"google_user_id": gid})
+        resp = data_tbl.get_item(Key={"pk": f"USER#{gid}", "sk": "PROFILE"})
         item = resp.get("Item")
         if item:
             from src.db.dynamo import User as DUser
@@ -291,7 +291,7 @@ def admin_stats_data(
     # Fallback: if Chat API returned no members, use users we know from logs
     if not members and logs_by_user:
         for uid in user_ids_with_logs:
-            resp = users_tbl.get_item(Key={"google_user_id": uid})
+            resp = data_tbl.get_item(Key={"pk": f"USER#{uid}", "sk": "PROFILE"})
             item = resp.get("Item")
             if item:
                 from src.db.dynamo import User as DUser
@@ -386,9 +386,9 @@ def find_not_logged_today(space_name: str) -> list[dict]:
     for member in members:
         gid = member["google_user_id"]
         # Query reading logs for today
-        resp = reading_tbl.query(
+        resp = data_tbl.query(
             KeyConditionExpression=(
-                Key("user_id").eq(gid) & Key("sk").begins_with(today)
+                Key("pk").eq(f"USER#{gid}") & Key("sk").begins_with(f"READ#{today}")
             ),
             Limit=1,
         )
@@ -443,9 +443,9 @@ def post_weekly_digests() -> int:
         return 0
 
     # Get all users with sleep_time (they're active users)
-    resp = users_tbl.query(
-        IndexName="has_sleep_time-index",
-        KeyConditionExpression=Key("has_sleep_time").eq("yes"),
+    resp = data_tbl.query(
+        IndexName="gsi1",
+        KeyConditionExpression=Key("gsi1pk").begins_with("SLEEPTIME#") & Key("gsi1sk").begins_with("USER#"),
     )
     from src.db.dynamo import User as DUser
     all_users = [DUser.from_item(i) for i in resp.get("Items", [])]

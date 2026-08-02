@@ -1,11 +1,11 @@
 """Single source of truth for boto3 DynamoDB tables and plain-Python dataclasses.
 
-Follows the same pattern as the Brudite-webapp aws_clients.py:
-  - boto3.resource("dynamodb") at module level
-  - One Table handle per DynamoDB table, each name read from env/config
-  - Plain @dataclass objects replace SQLAlchemy ORM models
-
-Local dev: set AWS_ENDPOINT_URL=http://localhost:8001 in .env to hit DynamoDB Local.
+Uses Single-Table Design pattern:
+  - Table: rbot-data
+  - Partition Key: pk
+  - Sort Key: sk
+  - GSI 1: gsi1pk, gsi1sk
+  - GSI 2: gsi2pk, gsi2sk
 """
 from __future__ import annotations
 
@@ -15,17 +15,11 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import boto3
+from dotenv import load_dotenv
 
-# ── Table name constants (set as env vars; defaults match template.yaml) ──────
+load_dotenv()
 
-USERS_TABLE      = os.environ.get("USERS_TABLE",        "rbot-users")
-SPACES_TABLE     = os.environ.get("SPACES_TABLE",       "rbot-spaces")
-READING_TABLE    = os.environ.get("READING_TABLE",      "rbot-reading-logs")
-HABITS_TABLE     = os.environ.get("HABITS_TABLE",       "rbot-habits")
-HABIT_LOGS_TABLE = os.environ.get("HABIT_LOGS_TABLE",   "rbot-habit-logs")
-REMINDERS_TABLE  = os.environ.get("REMINDERS_TABLE",    "rbot-reminders-sent")
-
-# ── boto3 resource + table handles ────────────────────────────────────────────
+DATA_TABLE = os.environ.get("DATA_TABLE", "rbot-data")
 
 _kwargs: dict = {}
 _endpoint = os.environ.get("AWS_ENDPOINT_URL")
@@ -34,15 +28,8 @@ if _endpoint:
 
 dynamodb = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "ap-south-1"), **_kwargs)
 
-users_tbl      = dynamodb.Table(USERS_TABLE)
-spaces_tbl     = dynamodb.Table(SPACES_TABLE)
-reading_tbl    = dynamodb.Table(READING_TABLE)
-habits_tbl     = dynamodb.Table(HABITS_TABLE)
-habit_logs_tbl = dynamodb.Table(HABIT_LOGS_TABLE)
-reminders_tbl  = dynamodb.Table(REMINDERS_TABLE)
+data_tbl = dynamodb.Table(DATA_TABLE)
 
-
-# ── Dataclasses (replace SQLAlchemy ORM models) ───────────────────────────────
 
 @dataclass
 class User:
@@ -56,7 +43,7 @@ class User:
     @staticmethod
     def from_item(item: dict) -> "User":
         return User(
-            google_user_id=item["google_user_id"],
+            google_user_id=item["pk"].replace("USER#", ""),
             display_name=item.get("display_name", ""),
             timezone=item.get("timezone", "Asia/Kolkata"),
             sleep_time=item.get("sleep_time"),
@@ -66,13 +53,15 @@ class User:
 
     def to_item(self) -> dict:
         item: dict = {
-            "google_user_id": self.google_user_id,
+            "pk": f"USER#{self.google_user_id}",
+            "sk": "PROFILE",
             "display_name": self.display_name,
             "timezone": self.timezone,
         }
         if self.sleep_time:
             item["sleep_time"] = self.sleep_time
-            item["has_sleep_time"] = "yes"   # GSI partition key
+            item["gsi1pk"] = f"SLEEPTIME#{self.sleep_time}" # For sleep time queries
+            item["gsi1sk"] = f"USER#{self.google_user_id}"
         if self.dm_space_id:
             item["dm_space_id"] = self.dm_space_id
         if self.created_at:
@@ -91,7 +80,7 @@ class Space:
     @staticmethod
     def from_item(item: dict) -> "Space":
         return Space(
-            space_id=item["space_id"],
+            space_id=item["pk"].replace("SPACE#", ""),
             space_type=item.get("space_type", "SPACE"),
             display_name=item.get("display_name", ""),
             admin_email=item.get("admin_email"),
@@ -100,10 +89,14 @@ class Space:
 
     def to_item(self) -> dict:
         item: dict = {
-            "space_id": self.space_id,
+            "pk": f"SPACE#{self.space_id}",
+            "sk": "METADATA",
             "space_type": self.space_type,
             "display_name": self.display_name,
         }
+        if self.space_type:
+            item["gsi1pk"] = f"TYPE#{self.space_type}"
+            item["gsi1sk"] = f"SPACE#{self.space_id}"
         if self.admin_email:
             item["admin_email"] = self.admin_email
         if self.added_at:
@@ -128,8 +121,8 @@ class ReadingLog:
     @staticmethod
     def from_item(item: dict) -> "ReadingLog":
         return ReadingLog(
-            user_id=item["user_id"],
-            sk=item["sk"],
+            user_id=item["pk"].replace("USER#", ""),
+            sk=item["sk"].replace("READ#", ""),
             log_date=item.get("log_date", ""),
             book_title=item.get("book_title", ""),
             chapter=item.get("chapter", ""),
@@ -143,8 +136,8 @@ class ReadingLog:
 
     def to_item(self) -> dict:
         item: dict = {
-            "user_id": self.user_id,
-            "sk": self.sk,
+            "pk": f"USER#{self.user_id}",
+            "sk": f"READ#{self.sk}",
             "log_date": self.log_date,
             "book_title": self.book_title,
             "chapter": self.chapter,
@@ -154,16 +147,19 @@ class ReadingLog:
             "thread_name": self.thread_name,
             "created_at": self.created_at,
         }
+        if self.space_id:
+            item["gsi1pk"] = f"SPACE#{self.space_id}"
+            item["gsi1sk"] = f"DATE#{self.log_date}"
         if self.quality_score is not None:
             item["quality_score"] = self.quality_score
         if self.thread_name:
-            item["thread_name_idx"] = self.thread_name  # copied for GSI
+            item["gsi2pk"] = f"THREAD#{self.thread_name}"
+            item["gsi2sk"] = f"USER#{self.user_id}"
         return item
 
 
 @dataclass
 class Habit:
-    """One reading habit per user. user_id is the PK."""
     user_id: str
     name: str = "reading"
     active: bool = True
@@ -175,7 +171,7 @@ class Habit:
     @staticmethod
     def from_item(item: dict) -> "Habit":
         return Habit(
-            user_id=item["user_id"],
+            user_id=item["pk"].replace("USER#", ""),
             name=item.get("name", "reading"),
             active=bool(item.get("active", True)),
             current_streak=int(item.get("current_streak", 0)),
@@ -186,7 +182,8 @@ class Habit:
 
     def to_item(self) -> dict:
         item: dict = {
-            "user_id": self.user_id,
+            "pk": f"USER#{self.user_id}",
+            "sk": f"HABIT#{self.name}",
             "name": self.name,
             "active": self.active,
             "current_streak": self.current_streak,
@@ -201,7 +198,6 @@ class Habit:
 
 @dataclass
 class HabitLog:
-    """One log per user per day. PK=user_id, SK=log_date."""
     user_id: str
     log_date: str                        # "YYYY-MM-DD"
     raw_text: str = ""
@@ -212,8 +208,8 @@ class HabitLog:
     @staticmethod
     def from_item(item: dict) -> "HabitLog":
         return HabitLog(
-            user_id=item["user_id"],
-            log_date=item["log_date"],
+            user_id=item["pk"].replace("USER#", ""),
+            log_date=item["sk"].replace("HLOG#", ""),
             raw_text=item.get("raw_text", ""),
             llm_note=item.get("llm_note", ""),
             space_id=item.get("space_id", ""),
@@ -222,10 +218,30 @@ class HabitLog:
 
     def to_item(self) -> dict:
         return {
-            "user_id": self.user_id,
+            "pk": f"USER#{self.user_id}",
+            "sk": f"HLOG#{self.log_date}",
             "log_date": self.log_date,
             "raw_text": self.raw_text,
             "llm_note": self.llm_note,
             "space_id": self.space_id,
             "thread_name": self.thread_name,
+        }
+
+
+@dataclass
+class ReminderSent:
+    date_str: str
+    user_id: str
+    
+    @staticmethod
+    def from_item(item: dict) -> "ReminderSent":
+        return ReminderSent(
+            date_str=item["pk"].replace("REMIND#", ""),
+            user_id=item["sk"].replace("USER#", ""),
+        )
+        
+    def to_item(self) -> dict:
+        return {
+            "pk": f"REMIND#{self.date_str}",
+            "sk": f"USER#{self.user_id}",
         }

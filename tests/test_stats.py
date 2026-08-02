@@ -190,19 +190,20 @@ def test_admin_stats_data_includes_zero_log_members(fixed_today):
     bob_user   = DUser(google_user_id="bob",   display_name="Bob")
 
     def fake_get_item(Key, **kwargs):
-        uid = Key.get("google_user_id")
+        pk = Key.get("pk", "")
+        uid = pk.replace("USER#", "")
         if uid == "alice":
             return {"Item": alice_user.to_item()}
         if uid == "bob":
             return {"Item": bob_user.to_item()}
         return {}
 
-    from src.db.dynamo import users_tbl, reading_tbl
+    from src.db.dynamo import data_tbl
     with (
         patch.object(digest, "list_space_members", fake_members),
         patch.object(digest, "_reading_logs_for_space_in_range", return_value=[alice_log]),
         patch.object(digest, "_reading_logs_for_user", return_value=[alice_log]),
-        patch.object(users_tbl, "get_item", side_effect=fake_get_item),
+        patch.object(data_tbl, "get_item", side_effect=fake_get_item),
     ):
         data = digest.admin_stats_data("week", "spaces/TEST", "admin@example.com", "Asia/Kolkata")
 

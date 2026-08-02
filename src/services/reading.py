@@ -4,7 +4,7 @@ from datetime import datetime
 
 from boto3.dynamodb.conditions import Key
 
-from src.db.dynamo import ReadingLog, reading_tbl
+from src.db.dynamo import ReadingLog, data_tbl
 from src.services import habits, llm
 
 log = logging.getLogger(__name__)
@@ -38,7 +38,7 @@ def _store(
         thread_name=thread_name or "",
         created_at=now,
     )
-    reading_tbl.put_item(Item=entry.to_item())
+    data_tbl.put_item(Item=entry.to_item())
     return entry
 
 
@@ -80,13 +80,25 @@ def log_reading(
 
     if evaluation["is_vague"]:
         return (
-            f"📖 {book}{chapter} — logged, but this reads a bit vague.\n"
+            f"👤 {user.display_name}\n"
+            f"📖 Book: {book}\n"
+            f"🔖 Chapter: {evaluation['chapter'] or 'N/A'}\n"
+            f"📝 Summary: {evaluation['summary']}\n\n"
+            f"⚠️ This reads a bit vague.\n"
             f"{evaluation['feedback']}\n\n"
             "Reply in this thread with more specific details and I'll upgrade your log! 💪"
         )
 
     score = f"{evaluation['quality_score']}/5" if evaluation["quality_score"] else "—"
-    parts = [f"📖 {book}{chapter} — logged! Quality: {score}.", evaluation["feedback"]]
+    parts = [
+        f"👤 {user.display_name}",
+        f"📖 Book: {book}",
+        f"🔖 Chapter: {evaluation['chapter'] or 'N/A'}",
+        f"📝 Summary: {evaluation['summary']}",
+        f"⭐ Quality: {score}",
+        "",
+        evaluation["feedback"]
+    ]
 
     questions = llm.generate_reflective_questions(evaluation["summary"])
     if questions:
@@ -103,12 +115,11 @@ def try_improve_vague_log(user, text: str, thread_name: str) -> str | None:
         return None
 
     # Query GSI by thread_name
-    resp = reading_tbl.query(
-        IndexName="thread_name-index",
-        KeyConditionExpression=Key("thread_name_idx").eq(thread_name),
-        FilterExpression="user_id = :uid AND is_vague = :v",
+    resp = data_tbl.query(
+        IndexName="gsi2",
+        KeyConditionExpression=Key("gsi2pk").eq(f"THREAD#{thread_name}") & Key("gsi2sk").eq(f"USER#{user.google_user_id}"),
+        FilterExpression="is_vague = :v",
         ExpressionAttributeValues={
-            ":uid": user.google_user_id,
             ":v": True,
         },
     )
@@ -134,7 +145,7 @@ def try_improve_vague_log(user, text: str, thread_name: str) -> str | None:
     entry.summary_text = evaluation["summary"] or entry.summary_text
     entry.quality_score = evaluation["quality_score"]
     entry.is_vague = evaluation["is_vague"]
-    reading_tbl.put_item(Item=entry.to_item())
+    data_tbl.put_item(Item=entry.to_item())
 
     if evaluation["is_vague"]:
         return f"Still feels a bit thin — {evaluation['feedback']}"

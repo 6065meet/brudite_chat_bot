@@ -89,10 +89,19 @@ def _timezone_items() -> list[dict]:
 
 
 def _dialog_response(card: dict) -> dict:
-    return {"action": {"dialog": {"body": card["card"]}}}
+    return {
+        "actionResponse": {
+            "type": "DIALOG",
+            "dialogAction": {
+                "dialog": {
+                    "body": card["card"]
+                }
+            }
+        }
+    }
 
 
-def habit_onboarding_dialog() -> dict:
+def habit_onboarding_dialog(as_dialog: bool = False) -> dict:
     card = _card(
         "habit_onboarding",
         "Build a reading habit",
@@ -138,10 +147,12 @@ def habit_onboarding_dialog() -> dict:
             },
         ],
     )
+    if as_dialog:
+        return _dialog_response(card)
     return {"cardsV2": [card]}
 
 
-def reading_dialog() -> dict:
+def reading_dialog(as_dialog: bool = False) -> dict:
     card = _card(
         "reading_log",
         "Log reading summary",
@@ -194,6 +205,8 @@ def reading_dialog() -> dict:
             },
         ],
     )
+    if as_dialog:
+        return _dialog_response(card)
     return {"cardsV2": [card]}
 
 

@@ -3,8 +3,8 @@ secrets/
 __pycache__/
 *.pyc
 .venv/
-.pytest_cache/
 env/
+.pytest_cache/
 .commandcode/
-chat_bot/.env
-chat_bot/.venv
+function.zip
+package/

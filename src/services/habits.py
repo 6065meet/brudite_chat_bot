@@ -13,11 +13,7 @@ from src.db.dynamo import (
     Habit,
     HabitLog,
     User,
-    habits_tbl,
-    habit_logs_tbl,
-    reading_tbl,
-    reminders_tbl,
-    users_tbl,
+    data_tbl,
 )
 from src.services import llm
 
@@ -58,29 +54,29 @@ def next_streak(last_log_date: str | None, current: int, log_date: str) -> int:
 # ── User CRUD ─────────────────────────────────────────────────────────────────
 
 def get_or_create_user(google_user_id: str, display_name: str) -> User:
-    resp = users_tbl.get_item(Key={"google_user_id": google_user_id})
+    resp = data_tbl.get_item(Key={"pk": f"USER#{google_user_id}", "sk": "PROFILE"})
     item = resp.get("Item")
     if item:
         user = User.from_item(item)
         if display_name and user.display_name != display_name:
             user.display_name = display_name
-            users_tbl.put_item(Item=user.to_item())
+            data_tbl.put_item(Item=user.to_item())
         return user
     # Create new user
     now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     user = User(google_user_id=google_user_id, display_name=display_name, created_at=now)
-    users_tbl.put_item(Item=user.to_item())
+    data_tbl.put_item(Item=user.to_item())
     return user
 
 
 def save_user(user: User) -> None:
-    users_tbl.put_item(Item=user.to_item())
+    data_tbl.put_item(Item=user.to_item())
 
 
 # ── Habit CRUD ────────────────────────────────────────────────────────────────
 
 def get_habit(user_id: str) -> Habit | None:
-    resp = habits_tbl.get_item(Key={"user_id": user_id})
+    resp = data_tbl.get_item(Key={"pk": f"USER#{user_id}", "sk": "HABIT#reading"})
     item = resp.get("Item")
     return Habit.from_item(item) if item else None
 
@@ -94,7 +90,7 @@ def create_habit(user: User, timezone: str, sleep_time_str: str) -> Habit:
 
     now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     habit = Habit(user_id=user.google_user_id, name="reading", active=True, created_at=now)
-    habits_tbl.put_item(Item=habit.to_item())
+    data_tbl.put_item(Item=habit.to_item())
     return habit
 
 
@@ -108,7 +104,7 @@ def active_habits(user: User) -> list[Habit]:
 # ── Habit log + streak ────────────────────────────────────────────────────────
 
 def _get_habit_log(user_id: str, log_date: str) -> HabitLog | None:
-    resp = habit_logs_tbl.get_item(Key={"user_id": user_id, "log_date": log_date})
+    resp = data_tbl.get_item(Key={"pk": f"USER#{user_id}", "sk": f"HLOG#{log_date}"})
     item = resp.get("Item")
     return HabitLog.from_item(item) if item else None
 
@@ -139,7 +135,7 @@ def log_progress(
     if existing:
         existing.raw_text = text
         existing.llm_note = parsed["note"]
-        habit_logs_tbl.put_item(Item=existing.to_item())
+        data_tbl.put_item(Item=existing.to_item())
         return (
             f"Already counted '{habit.name}' for today — updated your note. "
             f"Streak stands at {habit.current_streak} day(s). 🔁"
@@ -154,14 +150,14 @@ def log_progress(
         space_id=space_name,
         thread_name=thread_name or "",
     )
-    habit_logs_tbl.put_item(Item=log_entry.to_item())
+    data_tbl.put_item(Item=log_entry.to_item())
 
     # Update streak
     new_streak = next_streak(habit.last_log_date, habit.current_streak, today)
     habit.current_streak = new_streak
     habit.longest_streak = max(habit.longest_streak, new_streak)
     habit.last_log_date = today
-    habits_tbl.put_item(Item=habit.to_item())
+    data_tbl.put_item(Item=habit.to_item())
 
     return llm.habit_encouragement(habit.name, new_streak, parsed["note"])
 
@@ -175,9 +171,9 @@ def find_users_needing_reminder(hours_before_sleep: int) -> list[tuple[User, Hab
     from src.services.digest import _current_reading_streak
 
     # Query GSI for users who have set a sleep time
-    resp = users_tbl.query(
-        IndexName="has_sleep_time-index",
-        KeyConditionExpression=Key("has_sleep_time").eq("yes"),
+    resp = data_tbl.query(
+        IndexName="gsi1",
+        KeyConditionExpression=Key("gsi1pk").begins_with("SLEEPTIME#") & Key("gsi1sk").begins_with("USER#"),
     )
     items = resp.get("Items", [])
 
@@ -204,8 +200,8 @@ def find_users_needing_reminder(hours_before_sleep: int) -> list[tuple[User, Hab
             continue
 
         # Check reminder already sent today
-        reminder_resp = reminders_tbl.get_item(
-            Key={"user_id": user.google_user_id, "date_kind": f"{today_str}#habit_miss"}
+        reminder_resp = data_tbl.get_item(
+            Key={"pk": f"REMIND#{today_str}", "sk": f"USER#{user.google_user_id}"}
         )
         if reminder_resp.get("Item"):
             continue
@@ -229,16 +225,16 @@ def find_users_needing_reminder(hours_before_sleep: int) -> list[tuple[User, Hab
 
 
 def mark_reminder_sent(user: User, day: str) -> None:
-    reminders_tbl.put_item(Item={
-        "user_id": user.google_user_id,
-        "date_kind": f"{day}#habit_miss",
+    data_tbl.put_item(Item={
+        "pk": f"REMIND#{day}",
+        "sk": f"USER#{user.google_user_id}",
     })
 
 
 def _get_all_reading_logs_for_user(user_id: str) -> list:
     """Fetch all reading log items for a user (used for streak calc)."""
-    resp = reading_tbl.query(
-        KeyConditionExpression=Key("user_id").eq(user_id)
+    resp = data_tbl.query(
+        KeyConditionExpression=Key("pk").eq(f"USER#{user_id}") & Key("sk").begins_with("READ#")
     )
     from src.db.dynamo import ReadingLog as RL
     return [RL.from_item(i) for i in resp.get("Items", [])]

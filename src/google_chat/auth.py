@@ -16,10 +16,11 @@ def verify_bearer(authorization: str | None) -> bool:
         return False
     token = authorization.removeprefix("Bearer ").strip()
     try:
-        id_token.verify_oauth2_token(
+        id_token.verify_token(
             token,
             google_requests.Request(),
             audience=settings.google_project_number,
+            certs_url="https://www.googleapis.com/service_accounts/v1/metadata/jwk/chat@system.gserviceaccount.com"
         )
         return True
     except Exception:

@@ -9,7 +9,7 @@ import logging
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from src.db.dynamo import Space, spaces_tbl
+from src.db.dynamo import Space, data_tbl
 from src.google_chat import cards
 from src.google_chat.auth import verify_bearer
 from src.google_chat.client import send_space_message
@@ -49,7 +49,7 @@ def _space_name(event: dict) -> str:
 def _is_admin(user_email: str, space_name: str) -> bool:
     if user_email and ADMIN_EMAIL and user_email == ADMIN_EMAIL:
         return True
-    resp = spaces_tbl.get_item(Key={"space_id": space_name})
+    resp = data_tbl.get_item(Key={"pk": f"SPACE#{space_name}", "sk": "METADATA"})
     item = resp.get("Item")
     if item:
         space = Space.from_item(item)
@@ -102,19 +102,10 @@ def _handle_slash(command_id: str, event: dict) -> dict:
         return cards.option_picker_response()
 
     if command_id == CMD_HABIT:
-        # Habit onboarding is personal — DM only
-        space_event = event.get("space") or {}
-        if space_event.get("type") != "DM":
-            return {
-                "text": (
-                    "🌱 Habit setup is personal! Open a DM with me and use "
-                    "/habit there to set up your reading habit."
-                )
-            }
-        return cards.habit_onboarding_dialog()
+        return cards.habit_onboarding_dialog(as_dialog=False)
 
     if command_id == CMD_READING:
-        return cards.reading_dialog()
+        return cards.reading_dialog(as_dialog=False)
 
     if command_id == CMD_STATS:
         args = _message_text(event).strip().lower()
@@ -172,9 +163,9 @@ def _handle_card_clicked(event: dict) -> dict:
     invoked = (event.get("common") or {}).get("invokedFunction", "")
 
     if invoked == "open_habit_onboarding":
-        return cards.habit_onboarding_dialog()
+        return cards.habit_onboarding_dialog(as_dialog=True)
     if invoked == "open_reading_dialog":
-        return cards.reading_dialog()
+        return cards.reading_dialog(as_dialog=True)
 
     if invoked in ("stats_day", "stats_week", "stats_month"):
         user = habits.get_or_create_user(_user_id(event), _display_name(event))
@@ -261,4 +252,24 @@ async def chat_events(
             response = _handle_message(event)
     else:
         response = {}
+
+    # Make ALL responses private (ephemeral) EXCEPT reading logs or Dialogs
+    if event_type in ("MESSAGE", "CARD_CLICKED") and response:
+        is_dialog = response.get("actionResponse", {}).get("type") == "DIALOG"
+        is_reading_log = False
+        
+        if event_type == "MESSAGE":
+            message = event.get("message") or {}
+            text = _message_text(event)
+            if not message.get("slashCommand") and text:
+                if reading.try_improve_vague_log(habits.get_or_create_user(_user_id(event), ""), text, "") is None:
+                    if llm.classify_message(text) == "reading":
+                        is_reading_log = True
+        elif event_type == "CARD_CLICKED":
+            invoked = (event.get("common") or {}).get("invokedFunction", "")
+            if invoked == "submit_reading_log":
+                is_reading_log = True
+
+        if not is_dialog and not is_reading_log:
+            response["privateMessageViewer"] = {"name": event.get("user", {}).get("name", "")}
     return JSONResponse(response or {})

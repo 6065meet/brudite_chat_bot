@@ -5,7 +5,7 @@ from apscheduler.triggers.cron import CronTrigger
 from boto3.dynamodb.conditions import Key
 
 from src.config import settings
-from src.db.dynamo import spaces_tbl
+from src.db.dynamo import data_tbl
 from src.google_chat.client import send_dm, send_space_message, user_mention
 from src.services import digest, habits
 
@@ -46,9 +46,9 @@ def digest_job() -> int:
 
 
 def _get_group_spaces() -> list[dict]:
-    resp = spaces_tbl.query(
-        IndexName="space_type-index",
-        KeyConditionExpression=Key("space_type").eq("SPACE"),
+    resp = data_tbl.query(
+        IndexName="gsi1",
+        KeyConditionExpression=Key("gsi1pk").eq("TYPE#SPACE") & Key("gsi1sk").begins_with("SPACE#"),
     )
     return resp.get("Items", [])
 

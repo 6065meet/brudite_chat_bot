@@ -3,7 +3,7 @@ import logging
 import re
 from zoneinfo import ZoneInfo
 
-from src.db.dynamo import Space, spaces_tbl
+from src.db.dynamo import Space, data_tbl
 from src.services import habits
 
 log = logging.getLogger(__name__)
@@ -17,12 +17,12 @@ def register_space(space_name: str, space_type: str, display: str) -> None:
         display_name=display or "",
         added_at=datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
-    spaces_tbl.put_item(Item=space.to_item())
+    data_tbl.put_item(Item=space.to_item())
 
 
 def set_space_admin(space_name: str, admin_email: str) -> None:
-    spaces_tbl.update_item(
-        Key={"space_id": space_name},
+    data_tbl.update_item(
+        Key={"pk": f"SPACE#{space_name}", "sk": "METADATA"},
         UpdateExpression="SET admin_email = :e",
         ExpressionAttributeValues={":e": admin_email},
     )
